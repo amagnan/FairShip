@@ -1489,6 +1489,23 @@ def replay_tables(output, counts, replay_counts, pair_counts, diagnostics, scale
     return rows
 
 
+def prepared_materials(tree):
+    """Validate prepared vertices, allowing legacy files without SBTss."""
+    prefixes = ("mudis_DISvx", "mudis_DISvy", "mudis_DISvz", "muon_wDIS")
+    materials = []
+    missing = []
+    for material in MATERIALS:
+        names = [f"{prefix}_{material}" for prefix in prefixes]
+        present = [bool(tree.GetBranch(name)) for name in names]
+        if material == "SBTss" and not any(present):
+            continue
+        materials.append(material)
+        missing.extend(name for name, found in zip(names, present) if not found)
+    if missing:
+        raise ValueError(f"Missing branches in {tree.GetCurrentFile().GetName()}: {missing}")
+    return materials
+
+
 def run(config):
     with ExitStack() as output_streams:
         _run(config, output_streams)
@@ -1561,20 +1578,16 @@ def _run(config, output_streams):
             raise RuntimeError(f"Cannot load entry {entry}")
         if chain.GetTreeNumber() != previous_tree:
             previous_tree = chain.GetTreeNumber()
-            required = (
-                ["MCTrack", "strawtubesPoint", "TimeDetPoint", "UpstreamTaggerPoint", "vetoPoint", "muDIS_material"]
-                if is_replay
-                else [
-                    f"{prefix}_{mat}"
-                    for mat in MATERIALS
-                    for prefix in ("mudis_DISvx", "mudis_DISvy", "mudis_DISvz", "muon_wDIS")
-                ]
-            )
-            missing = [name for name in required if not chain.GetTree().GetBranch(name)]
-            if missing:
-                raise ValueError(f"Missing branches in {chain.GetFile().GetName()}: {missing}")
             if is_replay:
+                required = ["MCTrack", "strawtubesPoint", "TimeDetPoint", "UpstreamTaggerPoint", "vetoPoint", "muDIS_material"]
+                missing = [name for name in required if not chain.GetTree().GetBranch(name)]
+                if missing:
+                    raise ValueError(f"Missing branches in {chain.GetFile().GetName()}: {missing}")
                 geometry.load(Path(chain.GetFile().GetName()))
+            else:
+                materials = prepared_materials(chain.GetTree())
+                if "SBTss" not in materials:
+                    print(f"Legacy prepared input without SBTss vertices: {chain.GetFile().GetName()}", flush=True)
             source_ranges.append(
                 {
                     "path": str(Path(chain.GetFile().GetName()).resolve()),
@@ -1608,7 +1621,7 @@ def _run(config, output_streams):
                 cross_section=cross_section,
             )
         else:
-            for mat in MATERIALS:
+            for mat in materials:
                 xyz = [getattr(chain, f"mudis_DISv{axis}_{mat}") for axis in "xyz"]
                 if len({len(values) for values in xyz}) != 1:
                     raise ValueError(f"Inconsistent vertex arrays at entry {entry}, {mat}")
