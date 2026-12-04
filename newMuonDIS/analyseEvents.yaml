@@ -3,7 +3,7 @@ production_path: /eos/experiment/ship/user/ammagnan/MuonDIS/TRY2026/261009/
 type: disgen  # disgen, disfilter, disreplay_gen, disreplay_filter
 # Replay types now require replayFilter.py output (DOCA < 5 cm, vertex inside helium).
 # Keep sim_*_disreplay_gen/filter.root names in a separate selected production directory.
-# Four analysis stages: filtered input; DOCA < 1 cm + wall >= 5 cm + entrance window >= 20 cm; IP < 250; IP < 10.
+# Replay forks at IP < 250: exactly one vertex, or IP < 10 then exactly one vertex.
 # Detailed replay output: events.root, DIS tree (one event, all tracks and UBT/SBT hits).
 # For replay jobs, set tree_only: true (or --tree-only) and use summarizeAnalysis.py after merging.
 tree_only: false
@@ -11,7 +11,9 @@ n_events: 100000  # TChain entries (input muons for gen/filter; events for repla
 first_entry: 0  # Zero-based entry in the sorted input-file TChain; use disjoint ranges for jobs.
 save_plots: true  # Set false (or pass --no-plots) for split jobs; histogram archives are saved unless tree_only is true.
 cross_section: analytical  # sigma(pPythia) in mb, including the density-to-interaction conversion.
-# For replay filtered with --cross-section analytical, use stored to read muDIS_xsec.
+# For new replay output, use stored to read the analytical muDIS_xsec saved by NewMuDISGenerator.
+# Use analytical to recalculate it (e.g. for old replay files with a -1 placeholder).
+# The --cross-section CLI option overrides this YAML setting.
 weight_factor: 1.0  # Additional multiplier; do not include the old constant cross section here.
 # Omit cross_section (or use constant) to retain the legacy weight_factor-only behavior.
 # Additional scaling uses the original, unselected prepareEvents sum of MCTrack[0].fW.

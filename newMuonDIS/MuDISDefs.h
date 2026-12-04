@@ -92,7 +92,7 @@ struct MuonDISBranches {
       -1;                // actual count before filtering; -1 if not crossed
   double pPythia = -1.;  // beam momentum passed to Pythia, in GeV/c
   double wDIS;           // per input muon per volume
-  std::vector<double> DISxsec;  // per input muon per DIS
+  std::vector<double> DISxsec;  // native Pythia PARI(1) in mb per DIS
   std::vector<bool> DIStarget;  // per input muon per DIS, p=true, n=false
   std::vector<double> DISvx;
   std::vector<double> DISvy;

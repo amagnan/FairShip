@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import numpy as np
 
 TREE_NAME = "DIS"
-N_STEPS = 4
+# Stages 4 and 5 require one vertex after stages 2 and 3, respectively.
+STEP_PARENTS = (None, 0, 1, 2, 2, 3)
+N_STEPS = len(STEP_PARENTS)
 MATERIALS = ("MS", "UBT", "SBTsens", "SBTfr", "SSTsens", "SSTfr", "HE", "AIR", "HeBalloon", "REST", "SBTss")
 PAIR_FLOATS = ("p1_GeV", "p2_GeV", "doca_cm", "target_ip_cm")
 TRACK_INTS = ("pdg_id", "mother_id", "has_timing_hit", "selected", "stage_mask")

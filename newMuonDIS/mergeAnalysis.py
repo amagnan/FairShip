@@ -23,7 +23,7 @@ from analyseEvents import (
     scaled_rows,
     write_table,
 )
-from analysisTree import TREE_NAME, validate_tree
+from analysisTree import STEP_PARENTS, TREE_NAME, validate_tree
 from renderAnalysis import render_archive
 
 
@@ -233,7 +233,7 @@ def merge_events(inputs, output, scale, manifests, expected=None):
                     or len(weights) != len(STEPS)
                     or not flags[0]
                     or any(flag not in (0, 1) for flag in flags)
-                    or any(flags[i] and not flags[i - 1] for i in range(1, len(flags)))
+                    or any(flags[i] and not flags[parent] for i, parent in enumerate(STEP_PARENTS) if parent is not None)
                 ):
                     raise ValueError(f"Invalid event stages: {directory}, {source_entry}")
                 for step, (flag, weight) in enumerate(zip(flags, weights)):

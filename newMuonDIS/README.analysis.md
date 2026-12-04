@@ -27,11 +27,11 @@ the analytical interaction factor below when enabled. Its momentum comes from
 `muon_pPythia_<material>`. Empty material samples are skipped. `vertex_counts.csv` records
 counts, sums of weights and sums of squared weights per material.
 
-## Replay input and four-stage selection
+## Replay input and branched selection
 
 **Replay analysis now starts from `replayFilter.py` output**, after incoming-muon
 hit restoration. Unfiltered events that fail the baseline cause an error.
-The original six-stage numbering has been replaced:
+Stages 0–3 retain their numbering; stages 4 and 5 are independent final selections:
 
 | Stage | Cumulative requirement |
 | --- | --- |
@@ -39,6 +39,12 @@ The original six-stage numbering has been replaced:
 | 1 | At least one of those pairs also has DOCA < 1 cm, helium clearance >= 5 cm and entrance-window clearance >= 20 cm |
 | 2 | At least one surviving pair has target-plane IP < 250 cm |
 | 3 | At least one surviving pair has target-plane IP < 10 cm |
+| 4 | Exactly one candidate vertex survives stage 2 (IP < 250 cm) |
+| 5 | Exactly one candidate vertex survives stage 3 (IP < 10 cm) |
+
+The flow forks at stage 2: `2 -> 4` and `2 -> 3 -> 5`. Stage 5 does not
+require stage 4: multiple vertices below 250 cm can leave exactly one below
+10 cm. Each candidate is a track pair, as in the preceding selections.
 
 Hits are associated by MCTrack index. Straw stations are decoded as
 `GetDetectorID() // 1000000`. Position and momentum are taken from the
@@ -76,11 +82,11 @@ The small completion/normalization manifest remains `run.json`.
 | --- | --- |
 | `source_file`, `file_uuid`, `source_entry` | Original file identity and local tree entry |
 | `material`, `geometry_file`, `muDIS_muEntry`, `muDIS_disIndex` | Material, geometry reference and replay identity (missing IDs are -1) |
-| `passed_steps`, `stage_weights` | Four stage flags and event weights; unreached weights are NaN |
+| `passed_steps`, `stage_weights` | Six stage flags and event weights; failed stages have NaN weights |
 | `muDIS_pPythia`, `muDIS_xsec` | Pythia beam momentum in GeV/c and analytical cross section in mb; NaN in legacy constant mode |
 | `n_charged`, `n_neutral` | Initial DIS product multiplicities |
-| `selected_track_1`, `selected_track_2` | Four best-pair MCTrack IDs, ordered ascending; -1 for unreached stages |
-| `p1_GeV`, `p2_GeV` | Four best-pair momentum magnitudes, measured at the first Tr1/Tr2 hit |
+| `selected_track_1`, `selected_track_2` | Six best-pair MCTrack IDs, ordered ascending within each pair; -1 for failed stages |
+| `p1_GeV`, `p2_GeV` | Six best-pair momentum magnitudes, measured at the first Tr1/Tr2 hit |
 | `doca_cm`, `target_ip_cm`, `vertex_{x,y,z}_cm` | Best-pair reconstruction at each stage |
 | `common_ancestor_id`, `common_ancestor_pdg` | Nearest shared ancestor for each best pair; absent is -1/0 |
 | `track_*` | All stored MCTracks, indexed by original MCTrack ID |
@@ -175,7 +181,7 @@ The MS branch represents the preparation's restricted sampling path (last
 
 ## Histograms and summary tables
 
-Existing aggregate replay paths are `plots/step0/` through `plots/step3/`.
+Aggregate replay paths are `plots/step0/` through `plots/step5/`.
 Every filled replay histogram also has a material-separated copy under
 `plots/materials/<material>/stepN/`. The archive uses the same names without
 `plots/`. Material copies are allocated only when filled, to avoid allocating
@@ -187,6 +193,12 @@ zoomed IP, and truth-DIS transverse/longitudinal/3D distances plus truth
 containment. Pair multiplicity counts one entry per event. Particle histograms
 `particles/n_charged` and `particles/n_neutral` count only initial DIS products,
 with the stage event weight.
+
+At every stage, including both single-vertex branches, `n_tracks_all_detectors`
+counts distinct tracks with (Tr1 or Tr2) + (Tr3 or Tr4) + TD hits,
+and `n_tracks_p_gt_1` counts those also passing p > 1 GeV/c. Both retain the
+full event multiplicity, including tracks outside the surviving candidate,
+and fill once per passing event with that stage's event weight.
 
 `selected_pair/{p1_GeV,p2_GeV}`
 contains one entry per passed event/stage, weighted by the stage event weight.
@@ -236,7 +248,7 @@ pixi cvmfs python -u newMuonDIS/renderAnalysis.py analysis/summary/histograms.np
 ```
 
 The input may also be the summary directory. The renderer accepts version-7,
-version-8 and version-9 histogram archives and uses the adjacent `run.json` normalization scale
+version-8, version-9 and version-10 histogram archives and uses the adjacent `run.json` normalization scale
 for scaled plots. It does not require ROOT or the extraction's analysis-code
 signature. The output directory must be new or empty and distinct from the input;
 it receives `plots/` and `histogram_flows.csv`.
@@ -247,14 +259,21 @@ unweighted and weighted plots. `--scale` can also override the saved scale.
 
 ## Weights, normalization and merging
 
-Replayfilter can write the analytical cross section into `cbmsim.muDIS_xsec`
-using `--cross-section analytical`. Analyse those outputs with
+NewMuDISGenerator writes the analytical cross section into `cbmsim.muDIS_xsec`.
+Replayfilter preserves it by default (`--cross-section stored`), or explicitly
+recalculates it with `--cross-section analytical`. Analyse new replay outputs with
 `cross_section: stored` and `weight_factor: 1.0`. Stored mode reads the cross
 section in mb, rejects missing/nonfinite/nonpositive values (including the old
 `-1` placeholder), and applies the same conversion and DIS-only weighting
 described below. Raw MCTrack weights stay intact. Summary replay from
 `events.root` retains and uses this value without recomputing the formula.
 Stored mode is supported for replay input only.
+
+Analysis accepts `--cross-section stored|analytical|constant` to override the
+YAML `cross_section` parameter. Use `analytical` to recalculate from Pythia
+momentum for older replay files with missing or placeholder cross sections,
+or to apply a revised formula. Preparation retains native Pythia `PARI(1)`
+values; use `analytical` for prepared (`disgen`/`disfilter`) analysis.
 
 The example configuration replaces the old combined `weight_factor: 3.6e-6` with:
 
@@ -284,7 +303,7 @@ uses the common DIS weight, including the analytical interaction factor when ena
 Soft/DIS classification always uses original weights, before applying corrections.
 The factor is applied once. Weighted cutflows can
 therefore change when the last Soft-Soft pair fails, while raw event counts
-remain nested. Original unselected preparation normalization remains intact.
+remain nested along each branch. Original unselected preparation normalization remains intact.
 
 The event tree stores processed weights before target-normalization scaling.
 Multiply them by `normalization_scale` in `run.json` when that value is not null.
@@ -308,7 +327,8 @@ Material histograms and aggregate tables are merged when present.
 Use `--skip-event-records` to retain only histograms and aggregate tables;
 `run.json` records the omission. A further merge of a reduced result requires
 the same explicit option. This option is invalid for tree-only inputs.
-Version-8 and older analysis outputs must be regenerated: version 9 adds the
+Version-9 and older analysis outputs must be regenerated: version 10 adds the
+two single-vertex branches and their track-multiplicity histograms. Version 9 added the
 `SBTss` material category and its path-length branch. Version 8 added the
 analytical cross section and Pythia momentum branches. To include SBT support
 DIS, rebuild `ShipMuDIS` and regenerate prepared/filtered files with the new

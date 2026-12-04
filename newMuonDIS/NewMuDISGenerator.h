@@ -71,7 +71,7 @@ class NewMuDISGenerator : public SHiP::Generator {
   TString fMaterialLabel;   // material string for output branch
   Int_t fMuonEntry = -1;    // original input muon index for output branch
   Int_t fDISIndex = -1;     // original DIS index for output branch
-  Double_t fDISXsec = -1.;  // cross section of the DIS event
+  Double_t fDISXsec = -1.;  // analytical DIS cross section in mb
   Double_t fPythiaP =
       -1.;  // momentum of the muon used to generate the DIS event
   std::vector<Int_t> fNGenerated;  // initial count of generated DIS events

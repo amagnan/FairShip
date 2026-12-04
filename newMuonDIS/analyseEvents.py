@@ -15,11 +15,11 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-from analysisTree import CachedGeometry, NullPlots, TreeWriter
+from analysisTree import STEP_PARENTS, CachedGeometry, NullPlots, TreeWriter
 
 MATERIALS = ("MS", "UBT", "SBTsens", "SBTfr", "SSTsens", "SSTfr", "HE", "AIR", "HeBalloon", "REST", "SBTss")
 TYPES = ("disgen", "disfilter", "disreplay_gen", "disreplay_filter")
-OUTPUT_VERSION = 9
+OUTPUT_VERSION = 10
 # Avogadro constant times mb -> cm^2, for the stored density integral in g/cm^2.
 MB_TO_INTERACTION = 6.02214076e-4
 ANALYSIS_SHA256 = hashlib.sha256(
@@ -30,6 +30,8 @@ STEPS = (
     "DOCA < 1 cm, helium wall clearance >= 5 cm and entrance window clearance >= 20 cm",
     "target-plane IP < 250 cm",
     "target-plane IP < 10 cm",
+    "target-plane IP < 250 cm, exactly one candidate vertex",
+    "target-plane IP < 10 cm, exactly one candidate vertex",
 )
 UBT_WINDOWS = {"full": None, "400x600": (400, 600), "360x300": (360, 300), "140x310": (140, 310)}
 PAIR_MOMENTUM_HISTOGRAMS = (
@@ -1389,7 +1391,26 @@ def _replay(
     if not candidates:
         raise ValueError("Replay input does not pass replayFilter selection; run replayFilter.py first")
 
-    for step in range(len(STEPS)):
+    stage_candidates = {0: candidates}
+    for step, parent in enumerate(STEP_PARENTS):
+        candidates = stage_candidates[0 if parent is None else parent]
+        if step == 1:
+            candidates = [
+                v
+                for v in candidates
+                if v.doca < 1.0
+                and geometry.clearance(v.position) >= 5.0
+                and geometry.entrance_clearance(v.position) >= 20.0
+            ]
+        elif step == 2:
+            candidates = [v for v in candidates if target_ip(v) < 250.0]
+        elif step == 3:
+            candidates = [v for v in candidates if target_ip(v) < 10.0]
+        elif step in (4, 5):
+            candidates = candidates if len(candidates) == 1 else []
+        stage_candidates[step] = candidates
+        if not candidates:
+            continue
         weight = event_weight(v.weight for v in candidates)
         passed(step, weight, surviving_tracks(candidates))
         leading = min(candidates, key=lambda v: (v.doca, *sorted(t.track_id for t in v.tracks)))
@@ -1402,6 +1423,8 @@ def _replay(
                 f"step{step}/daughters/p_GeV", float(np.linalg.norm(track.momentum)), 0, 100, weight_of(track.weight)
             )
         plots.one(f"step{step}/n_pairs", len(candidates), -0.5, 20.5, weight, 21)
+        plots.one(f"step{step}/n_tracks_all_detectors", len(momenta), -0.5, 20.5, weight, 21)
+        plots.one(f"step{step}/n_tracks_p_gt_1", len(tracks), -0.5, 20.5, weight, 21)
         for vertex in candidates:
             pair_weight = weight_of(vertex.weight)
             pair_passed(step, vertex.tracks, pair_weight, vertex)
@@ -1412,23 +1435,8 @@ def _replay(
             plots.one(f"step{step}/target_ip_cm", ip, 0, 500, pair_weight)
             plots.one(f"step{step}/target_ip_zoom_cm", ip, 0, 20, pair_weight)
         if step == 0:
-            plots.one("step0/n_tracks_all_detectors", len(momenta), -0.5, 20.5, weight, 21)
-            plots.one("step0/n_tracks_p_gt_1", len(tracks), -0.5, 20.5, weight, 21)
             for momentum, track_weight in momenta:
                 plots.one("step0/track_p_GeV", momentum, 0, 100, weight_of(track_weight))
-            candidates = [
-                v
-                for v in candidates
-                if v.doca < 1.0
-                and geometry.clearance(v.position) >= 5.0
-                and geometry.entrance_clearance(v.position) >= 20.0
-            ]
-        elif step == 1:
-            candidates = [v for v in candidates if target_ip(v) < 250.0]
-        elif step == 2:
-            candidates = [v for v in candidates if target_ip(v) < 10.0]
-        if not candidates:
-            break
 
 
 def book_plots(config, is_replay=True, tree_only=False):
@@ -1439,15 +1447,12 @@ def book_plots(config, is_replay=True, tree_only=False):
         for vertical, horizontal in [("x", "z"), ("y", "z"), ("y", "x")]:
             plots.book(f"{prefix}/{vertical}_vs_{horizontal}", (plots.axes[horizontal], plots.axes[vertical]))
     if is_replay:
-        for name, low, high, bins in [
-            ("step0/n_tracks_all_detectors", -0.5, 20.5, 21),
-            ("step0/track_p_GeV", 0, 100, 100),
-            ("step0/n_tracks_p_gt_1", -0.5, 20.5, 21),
-        ]:
-            plots.book(name, (np.linspace(low, high, bins + 1),))
+        plots.book("step0/track_p_GeV", (np.linspace(0, 100, 101),))
         for step in range(len(STEPS)):
             for name, low, high, bins in [
                 ("n_pairs", -0.5, 20.5, 21),
+                ("n_tracks_all_detectors", -0.5, 20.5, 21),
+                ("n_tracks_p_gt_1", -0.5, 20.5, 21),
                 ("doca_cm", 0, 5, 100),
                 ("helium_clearance_cm", 0, 300, 100),
                 ("target_ip_cm", 0, 500, 100),
@@ -1748,6 +1753,10 @@ def main():
     parser.add_argument("--first-entry", type=int, help="First TChain entry (zero-based)")
     parser.add_argument("--n-events", type=int, help="Number of entries, or -1 for all remaining")
     parser.add_argument("--output-dir", help="Unique, empty output directory for this job")
+    parser.add_argument(
+        "--cross-section", choices=("stored", "analytical", "constant"),
+        help="Override YAML: use stored replay muDIS_xsec, recalculate sigma(pPythia), or apply only weight_factor",
+    )
     parser.add_argument("--no-plots", action="store_true", help="Save tables and histograms without rendering")
     parser.add_argument(
         "--tree-only", action="store_true", help="Extract replay event tree; defer histograms and tables"
@@ -1757,7 +1766,7 @@ def main():
         config = yaml.safe_load(stream)
     if not isinstance(config, dict):
         parser.error("YAML must contain a mapping")
-    for key in ("first_entry", "n_events", "output_dir"):
+    for key in ("first_entry", "n_events", "output_dir", "cross_section"):
         if getattr(args, key) is not None:
             config[key] = getattr(args, key)
     if args.no_plots:

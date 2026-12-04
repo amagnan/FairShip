@@ -5,10 +5,12 @@
 #include "NewMuDISGenerator.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include "FairLogger.h"
 #include "FairPrimaryGenerator.h"
+#include "MuDISCrossSection.h"
 #include "TFile.h"
 #include "TGeoCompositeShape.h"
 #include "TGeoEltu.h"
@@ -270,8 +272,9 @@ Bool_t NewMuDISGenerator::ReadEvent(FairPrimaryGenerator* cpg) {
     fMaterialLabel = MatTypeStr[fMat];
     fMuonEntry = static_cast<Int_t>(fnmu);
     fDISIndex = fnmuDis;
-    // DISxsec is not reliable yet; retain the -1 placeholder.
+    // Recompute also for older inputs containing Pythia's PARI(1) values.
     fPythiaP = lBr->pPythia;
+    fDISXsec = AnalyticalCrossSection(fPythiaP);
     fMuonPathLength = finEv.pathLength;
     fMuonPathLengthByMat = finEv.pathLengthByMat;
     for (unsigned material = 0; material < nMats; ++material) {
@@ -360,6 +363,14 @@ bool NewMuDISGenerator::ValidateEntry(Long64_t entry) const {
     if (!finEv.br[material].IsValid()) {
       LOG(error) << "NewMuDISGenerator: inconsistent DIS vectors in entry "
                  << entry << " material " << MatTypeStr[material];
+      return false;
+    }
+    const auto& branch = finEv.br[material];
+    if (fMaterials.Contains(material) && branch.nDISevts > 0 &&
+        (!std::isfinite(branch.pPythia) || branch.pPythia <= 0.)) {
+      LOG(error) << "NewMuDISGenerator: invalid Pythia momentum "
+                 << branch.pPythia << " in entry " << entry << " material "
+                 << MatTypeStr[material];
       return false;
     }
   }

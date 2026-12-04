@@ -32,10 +32,13 @@ The selection reuses the helpers in `analyseEvents.py`:
 
 Use `--cross-section analytical` to replace `muDIS_xsec` with
 `0.0000599 + 0.0002839 * log(muDIS_pPythia / 2)**2` in mb (natural log,
-momentum in GeV/c). Both inputs must be scalar double branches, and selected
+momentum in GeV/c). `muDIS_pPythia` and an existing `muDIS_xsec` must be scalar
+double branches; recalculation also creates `muDIS_xsec` if absent. Selected
 events require finite positive Pythia momentum. The default `stored` mode
-preserves the input cross section, including any legacy placeholder. The
-chosen mode is recorded in `replayFilter` metadata, also for empty outputs.
+preserves the analytical cross section now written by NewMuDISGenerator.
+It also preserves legacy placeholders; select `analytical` to replace those.
+Preparation continues to store native Pythia `PARI(1)` in `mudis_DISxsec_<VOL>`.
+The chosen mode is recorded in `replayFilter` metadata, also for empty outputs.
 Analyse analytical filter outputs with `cross_section: stored` and
 `weight_factor: 1.0`; the interaction conversion is applied once during analysis.
 

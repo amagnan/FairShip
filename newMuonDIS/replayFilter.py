@@ -23,11 +23,14 @@ def clone_filtered_tree(tree, cross_section="stored"):
     if cross_section == "analytical":
         for name in ("muDIS_xsec", "muDIS_pPythia"):
             branch = tree.GetBranch(name)
+            if name == "muDIS_xsec" and not branch:
+                continue  # Recalculation can also add the branch to older files.
             leaf = branch.GetLeaf(name) if branch else None
             if (not leaf or leaf.GetTypeName() != "Double_t"
                     or leaf.GetLenStatic() != 1 or leaf.GetLeafCount()):
                 raise ValueError(f"Analytical replayfilter requires scalar Double_t {name}")
-        tree.SetBranchStatus("muDIS_xsec", False)
+        if tree.GetBranch("muDIS_xsec"):
+            tree.SetBranchStatus("muDIS_xsec", False)
         value = array("d", [0.0])
     selected = tree.CloneTree(0)
     if not selected:
@@ -211,7 +214,7 @@ def main():
     parser.add_argument("-s", "--start_event", type=int, default=0, help="First input entry (default: 0)")
     parser.add_argument("-n", "--n_events", type=int, default=-1, help="Input entries to process (-1: all remaining)")
     parser.add_argument("--cross-section", choices=("stored", "analytical"), default="stored",
-                        help="Preserve muDIS_xsec or replace it with sigma(muDIS_pPythia) in mb")
+                        help="Use stored replay muDIS_xsec (default), or recalculate sigma(muDIS_pPythia) in mb")
     parser.add_argument(
         "--diagnostics",
         action="store_true",
