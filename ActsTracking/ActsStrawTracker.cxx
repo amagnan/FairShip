@@ -24,20 +24,24 @@
 #include "Acts/EventData/VectorTrackContainer.hpp"
 #include "Acts/Geometry/GeometryContext.hpp"
 #include "Acts/MagneticField/MagneticFieldContext.hpp"
+#include "Acts/Propagator/ActorList.hpp"
 #include "Acts/Propagator/DirectNavigator.hpp"
 #include "Acts/Propagator/EigenStepper.hpp"
+#include "Acts/Propagator/MaterialInteractor.hpp"
 #include "Acts/Propagator/Propagator.hpp"
 #include "Acts/Propagator/VoidNavigator.hpp"
 #include "Acts/Surfaces/PlaneSurface.hpp"
-#include "Acts/TrackFitting/GainMatrixSmoother.hpp"
 #include "Acts/TrackFitting/GainMatrixUpdater.hpp"
 #include "Acts/TrackFitting/KalmanFitter.hpp"
+#include "Acts/TrackFitting/MbfSmoother.hpp"
 #include "Acts/Utilities/CalibrationContext.hpp"
 #include "Acts/Utilities/Logger.hpp"
 #include "Acts/Utilities/UnitVectors.hpp"
 #include "ActsFrame.hpp"
 #include "ActsShipField.hpp"
 #include "ActsStrawGeometry.hpp"
+#include "ActsVertexGeometry.hpp"
+#include "ActsVertexing.hpp"
 #include "StrawPatRec.hpp"
 #include "TGeoManager.h"
 #include "TVirtualMagField.h"
@@ -47,6 +51,12 @@ namespace SHiP {
 namespace {
 
 namespace u = Acts::UnitConstants;
+using ActsVertexGeometry::closestPoint;
+using ActsVertexGeometry::constantZPlane;
+using ActsVertexGeometry::lineDistance;
+using ActsVertexGeometry::tangent;
+using ActsVertexGeometry::tangents;
+using ActsVertexGeometry::vertexSeed;
 
 using Trajectory = Acts::VectorMultiTrajectory;
 using TrackContainer = Acts::TrackContainer<Acts::VectorTrackContainer,
@@ -68,10 +78,6 @@ constexpr int kMaxRefits = 3;
 constexpr double kOutlierPull = 5.;
 /// Step of the field integration along the track (cm)
 constexpr double kFieldStep = 5.;
-/// GeV per (T m) for a unit charge
-constexpr double kKick = 0.299792458;
-/// Highest seed momentum (GeV), for tracks with no measurable kink
-constexpr double kMaxSeedMomentum = 1000.;
 /// Fewest measurements a fitted track may keep
 constexpr int kMinFitMeasurements = 10;
 /// Ambiguity resolution between fitted tracks: the weight of a hit against
@@ -87,14 +93,15 @@ constexpr std::size_t kMinTrackHits = 20;
 // The time is not measured, so it is effectively left free
 constexpr double kSeedSigmaTime = 1e9;
 
-/// Range of the vertex seed along the beam (ACTS x)
-constexpr double kVertexSeedMinX = 20 * u::m;
-constexpr double kVertexSeedMaxX = 90 * u::m;
 /// Iterations and convergence of the vertex seed
 constexpr int kVertexIterations = 10;
 constexpr double kVertexTolerance = 0.1 * u::mm;
 
 constexpr double kPathLimit = 100 * u::m;
+
+/// Field (kGauss) below which the vertex finding takes tracks as straight
+/// lines; 1 G deflects a 1 GeV track by 0.03 mrad per metre
+constexpr double kFieldFreeB = 1e-3;
 
 struct StrawMeasurement {
   const Acts::Surface* surface;
@@ -105,6 +112,14 @@ struct StrawMeasurement {
   /// Side of the wire in the current fit
   int sign{1};
 };
+
+/// Whether a track state holds a measurement the fit reached. Not every
+/// measurement given to the fit has one: ACTS skips surfaces it cannot
+/// intersect.
+template <typename TrackState>
+bool isFittedMeasurement(const TrackState& state) {
+  return state.hasCalibrated() && state.hasSmoothed();
+}
 
 /// Upper triangle of a symmetric matrix, row-major
 template <int N, std::size_t M = N * (N + 1) / 2>
@@ -179,78 +194,6 @@ Acts::SquareMatrix3 shipMomentumCovariance(
   return jacobian * params.covariance().value() * jacobian.transpose();
 }
 
-/// A straight line: a point and a unit direction
-using Tangent = std::pair<Acts::Vector3, Acts::Vector3>;
-
-/// Tangent of a track with the given bound parameters on a surface
-Tangent tangent(const Acts::Surface& surface, const Acts::BoundVector& params,
-                const Acts::GeometryContext& gctx) {
-  const Acts::Vector3 direction = Acts::makeDirectionFromPhiTheta(
-      params[Acts::eBoundPhi], params[Acts::eBoundTheta]);
-  return {surface.localToGlobal(
-              gctx,
-              Acts::Vector2(params[Acts::eBoundLoc0], params[Acts::eBoundLoc1]),
-              direction),
-          direction};
-}
-
-std::vector<Tangent> tangents(
-    const std::vector<Acts::BoundTrackParameters>& tracks,
-    const Acts::GeometryContext& gctx) {
-  std::vector<Tangent> lines;
-  for (const auto& track : tracks) {
-    lines.push_back(
-        tangent(track.referenceSurface(), track.parameters(), gctx));
-  }
-  return lines;
-}
-
-/// The point closest to a set of lines, in the least-squares sense
-Acts::Vector3 closestPoint(const std::vector<Tangent>& lines) {
-  Acts::SquareMatrix3 a = Acts::SquareMatrix3::Zero();
-  Acts::Vector3 b = Acts::Vector3::Zero();
-  for (const auto& [position, direction] : lines) {
-    const Acts::SquareMatrix3 projection =
-        Acts::SquareMatrix3::Identity() - direction * direction.transpose();
-    a += projection;
-    b += projection * position;
-  }
-  return a.colPivHouseholderQr().solve(b);
-}
-
-/// Starting point of the vertex fit: the closest point of the straight
-/// tracks, kept within the range along the beam where vertices are
-Acts::Vector3 vertexSeed(const std::vector<Acts::BoundTrackParameters>& tracks,
-                         const Acts::GeometryContext& gctx) {
-  Acts::Vector3 seed = closestPoint(tangents(tracks, gctx));
-  if (!seed.allFinite()) {
-    seed = Acts::Vector3(0.5 * (kVertexSeedMinX + kVertexSeedMaxX), 0., 0.);
-  }
-  seed.x() = std::clamp(seed.x(), kVertexSeedMinX, kVertexSeedMaxX);
-  return seed;
-}
-
-/// Plane of constant z (SHiP), i.e. constant x (ACTS), through a point
-std::shared_ptr<Acts::PlaneSurface> constantZPlane(const Acts::Vector3& point) {
-  Acts::Transform3 transform = Acts::Transform3::Identity();
-  transform.linear().col(0) = Acts::Vector3::UnitY();
-  transform.linear().col(1) = Acts::Vector3::UnitZ();
-  transform.linear().col(2) = Acts::Vector3::UnitX();
-  transform.translation() = point;
-  return Acts::Surface::makeShared<Acts::PlaneSurface>(transform);
-}
-
-/// Distance of closest approach between two straight lines
-double lineDistance(const Acts::Vector3& p1, const Acts::Vector3& d1,
-                    const Acts::Vector3& p2, const Acts::Vector3& d2) {
-  const Acts::Vector3 delta = p1 - p2;
-  const Acts::Vector3 normal = d1.cross(d2);
-  if (normal.norm() > 1e-12) {
-    return std::abs(delta.dot(normal)) / normal.norm();
-  }
-  return delta.cross(d1.normalized()).norm();
-}
-
 }  // namespace
 
 struct ActsStrawTracker::Impl {
@@ -265,14 +208,17 @@ struct ActsStrawTracker::Impl {
         extrapolator(
             Stepper(field), Acts::VoidNavigator(),
             Acts::getDefaultLogger("Extrapolator", Acts::Logging::WARNING)),
+        materialExtrapolator(Stepper(field), Acts::DirectNavigator(),
+                             Acts::getDefaultLogger("MaterialExtrapolator",
+                                                    Acts::Logging::WARNING)),
         tracks(std::make_shared<Acts::VectorTrackContainer>(),
                std::make_shared<Trajectory>()) {
     extensions.surfaceAccessor.connect<&Impl::surfaceOf>(this);
     extensions.calibrator.connect<&Impl::calibrate>(this);
     extensions.updater
         .connect<&Acts::GainMatrixUpdater::operator()<Trajectory>>(&updater);
-    extensions.smoother
-        .connect<&Acts::GainMatrixSmoother::operator()<Trajectory>>(&smoother);
+    extensions.smoother.connect<&Acts::MbfSmoother::operator()<Trajectory>>(
+        &smoother);
 
     // The magnet sits between stations 2 and 3
     for (const auto& [id, wire] : straws.wires()) {
@@ -282,9 +228,51 @@ struct ActsStrawTracker::Impl {
         magnetEnd = std::min(magnetEnd, wire.z);
       }
     }
-    LineSegment axis;
-    const auto [integral, centre] = fieldIntegral(axis);
-    patRec.emplace(StrawPatRec::Config{}, centre, integral);
+    patRec.emplace(StrawPatRec::Config{}, [this](const LineSegment& line) {
+      return fieldIntegrals(line);
+    });
+
+    // The field is sampled on the beam axis and at four points halfway to
+    // the edges of the first station, whose extent is that of its straws
+    double firstStation = std::numeric_limits<double>::infinity();
+    double halfWidth = 0.;
+    double halfHeight = 0.;
+    for (const auto& [id, wire] : straws.wires()) {
+      if (wire.station == 1) {
+        firstStation = std::min(firstStation, wire.z);
+        halfWidth = std::max(halfWidth, wire.halfLength);
+        halfHeight = std::max(halfHeight, std::abs(wire.y));
+      }
+    }
+    if (!std::isfinite(firstStation)) {
+      throw std::runtime_error("ActsStrawTracker: no straws in station 1");
+    }
+    vertexReferenceZ = fieldFreeZ(firstStation, {{0., 0.},
+                                                 {0.5 * halfWidth, 0.},
+                                                 {-0.5 * halfWidth, 0.},
+                                                 {0., 0.5 * halfHeight},
+                                                 {0., -0.5 * halfHeight}});
+  }
+
+  /// The most downstream z (cm) upstream of `from` from which there is no
+  /// field at any of the points (x, y), down to the start of the vertex range
+  double fieldFreeZ(
+      double from, const std::vector<std::pair<double, double>>& points) const {
+    const double lowest = ActsVertexGeometry::kVertexSeedMinX / u::cm;
+    double z = from;
+    for (; z > lowest; z -= kFieldStep) {
+      double largest = 0.;
+      for (const auto& [px, py] : points) {
+        const double x[3] = {px, py, z};
+        double b[3] = {0., 0., 0.};
+        shipField->Field(x, b);
+        largest = std::max(largest, std::hypot(b[0], b[1], b[2]));
+      }
+      if (largest < kFieldFreeB) {
+        break;
+      }
+    }
+    return std::max(z, lowest);
   }
 
   /// Hits for the pattern recognition, from measurement indices
@@ -300,10 +288,9 @@ struct ActsStrawTracker::Impl {
   std::optional<std::size_t> fitOnce(const std::vector<Int_t>& indices,
                                      const Acts::BoundTrackParameters& start);
 
-  /// Integral of Bx along a straight line through the magnet (T m), and the
-  /// z of its centre (cm)
-  std::pair<double, double> fieldIntegral(const LineSegment& line) const {
-    double integral = 0.;
+  /// Integrals of Bx and By along a straight line through the magnet
+  FieldIntegrals fieldIntegrals(const LineSegment& line) const {
+    FieldIntegrals integrals;
     double moment = 0.;
     for (double z = magnetStart; z < magnetEnd; z += kFieldStep) {
       const double zMid = z + kFieldStep / 2.;
@@ -312,11 +299,13 @@ struct ActsStrawTracker::Impl {
       shipField->Field(x, b);
       // kGauss to T, cm to m
       const double bx = 0.1 * b[0] * 0.01 * kFieldStep;
-      integral += bx;
+      integrals.bx += bx;
+      integrals.by += 0.1 * b[1] * 0.01 * kFieldStep;
       moment += bx * zMid;
     }
-    return {integral, integral != 0. ? moment / integral
-                                     : 0.5 * (magnetStart + magnetEnd)};
+    integrals.centre = integrals.bx != 0. ? moment / integrals.bx
+                                          : 0.5 * (magnetStart + magnetEnd);
+    return integrals;
   }
 
   const Acts::Surface* surfaceOf(const Acts::SourceLink& sourceLink) const {
@@ -343,19 +332,107 @@ struct ActsStrawTracker::Impl {
     return tracks.getTrack(track).createParametersAtReference();
   }
 
-  /// Propagate to `target` in whichever direction reaches it
-  std::optional<Acts::BoundTrackParameters> extrapolate(
-      const Extrapolator& propagator, const Acts::BoundTrackParameters& start,
-      const Acts::Surface& target) const {
-    for (const auto direction :
-         {Acts::Direction::Forward(), Acts::Direction::Backward()}) {
+  /// The measurements of the fitted states of a track, ordered along it
+  std::vector<Int_t> fittedMeasurements(std::size_t track) const {
+    std::vector<Int_t> indices;
+    for (const auto state : tracks.getTrack(track).trackStatesReversed()) {
+      if (isFittedMeasurement(state)) {
+        indices.push_back(static_cast<Int_t>(
+            state.getUncalibratedSourceLink().template get<std::size_t>()));
+      }
+    }
+    std::reverse(indices.begin(), indices.end());
+    return indices;
+  }
+
+  /// Propagate to `target` in whichever direction reaches it, also returning
+  /// the path length (ACTS units), signed: negative when the target is
+  /// reached against the momentum direction
+  std::optional<std::pair<Acts::BoundTrackParameters, double>>
+  extrapolateWithLength(const Extrapolator& propagator,
+                        const Acts::BoundTrackParameters& start,
+                        const Acts::Surface& target) const {
+    // Try first the direction in which the straight line along the momentum
+    // meets the target. A propagation the wrong way only stops at the path
+    // limit, as the void navigator has no world boundary; the other
+    // direction stays as the fallback in case the field changes the answer.
+    const auto intersection =
+        target.intersect(gctx, start.position(gctx), start.direction())
+            .closest();
+    const bool behind =
+        intersection.isValid() && intersection.pathLength() < 0.;
+    const auto first =
+        behind ? Acts::Direction::Backward() : Acts::Direction::Forward();
+    const auto second =
+        behind ? Acts::Direction::Forward() : Acts::Direction::Backward();
+    for (const auto direction : {first, second}) {
       Extrapolator::Options<> options(gctx, mctx);
       options.pathLimit = kPathLimit;
       options.direction = direction;
       auto result = propagator.propagate(start, target, options);
       if (result.ok() && result.value().endParameters.has_value()) {
-        return result.value().endParameters.value();
+        // Take the sign from the direction rather than relying on the
+        // sign convention of the accumulated path length
+        const double sign = direction == Acts::Direction::Forward() ? 1. : -1.;
+        const double length = sign * std::abs(result.value().pathLength);
+        return std::make_pair(result.value().endParameters.value(), length);
       }
+    }
+    return std::nullopt;
+  }
+
+  /// As extrapolateWithLength(), returning only the parameters
+  std::optional<Acts::BoundTrackParameters> extrapolate(
+      const Extrapolator& propagator, const Acts::BoundTrackParameters& start,
+      const Acts::Surface& target) const {
+    auto result = extrapolateWithLength(propagator, start, target);
+    if (!result) {
+      return std::nullopt;
+    }
+    return std::move(result->first);
+  }
+
+  /// Smoothed parameters at the first (or last) fitted measurement of a
+  /// track; the parameters at the reference surface if it has none
+  Acts::BoundTrackParameters endSmoothedParameters(Int_t track,
+                                                   bool last) const {
+    // Throws for a bad index, like the other track accessors
+    Acts::BoundTrackParameters params = trackParameters(track);
+    const auto proxy = tracks.getTrack(track);
+    // The states run from the last to the first measurement
+    for (const auto state : proxy.trackStatesReversed()) {
+      if (!isFittedMeasurement(state)) {
+        continue;
+      }
+      params = Acts::BoundTrackParameters(
+          state.referenceSurface().getSharedPtr(), state.smoothed(),
+          state.smoothedCovariance(), proxy.particleHypothesis());
+      if (last) {
+        break;
+      }
+    }
+    return params;
+  }
+
+  /// Propagate to the plane of constant z `target` at `targetZ` (SHiP, cm),
+  /// with multiple scattering and energy loss in the passive material
+  /// between
+  std::optional<Acts::BoundTrackParameters> extrapolateThroughMaterial(
+      const Acts::BoundTrackParameters& start, const Acts::Surface& target,
+      double targetZ) const {
+    const double startZ = ActsFrame::positionToShip(start.position(gctx)).z();
+    const double pz = ActsFrame::momentumToShip(start.momentum()).z();
+    const bool forward = (targetZ - startZ) * pz > 0.;
+    auto sequence = straws.materialSequence(startZ, targetZ, pz, target);
+    DirectPropagator::Options<Acts::ActorList<Acts::MaterialInteractor>>
+        options(gctx, mctx);
+    options.pathLimit = kPathLimit;
+    options.direction =
+        forward ? Acts::Direction::Forward() : Acts::Direction::Backward();
+    options.navigation.surfaceSequence = std::move(sequence);
+    auto result = materialExtrapolator.propagate(start, target, options);
+    if (result.ok() && result.value().endParameters.has_value()) {
+      return result.value().endParameters.value();
     }
     return std::nullopt;
   }
@@ -368,8 +445,15 @@ struct ActsStrawTracker::Impl {
   std::optional<StrawPatRec> patRec;
   KalmanFitter fitter;
   Extrapolator extrapolator;
+  /// Through the passive material, for the extrapolation to vertices
+  DirectPropagator materialExtrapolator;
   Acts::GainMatrixUpdater updater;
-  Acts::GainMatrixSmoother smoother;
+  /// The gain-matrix smoother inverts the predicted covariance, which is
+  /// nearly singular in the magnet: there, the bending angle is almost fully
+  /// correlated with the poorly known q/p. Below about 10 GeV/c the smoothed
+  /// covariance then stops being positive definite. The modified
+  /// Bryson-Frazier smoother only inverts the residual covariance.
+  Acts::MbfSmoother smoother;
   Acts::KalmanFitterExtensions<Trajectory> extensions;
   Acts::GeometryContext gctx =
       Acts::GeometryContext::dangerouslyDefaultConstruct();
@@ -377,8 +461,19 @@ struct ActsStrawTracker::Impl {
   Acts::CalibrationContext cctx;
   std::vector<StrawMeasurement> measurements;
   TrackContainer tracks;
-  /// Measurements used in each track
+  /// Measurements given to the final fit of each track, ordered in z. The
+  /// ambiguity resolution in FindTracks counts and compares these.
   std::vector<std::vector<Int_t>> trackMeasurements;
+  /// Measurements of the fitted states of each track, ordered along it: those
+  /// of trackMeasurements less any surface the fit skipped
+  std::vector<std::vector<Int_t>> fittedTrackMeasurements;
+
+  ActsVertexFinder vertexFinder;
+  std::unique_ptr<const Acts::Logger> logger =
+      Acts::getDefaultLogger("ActsStrawTracker", Acts::Logging::WARNING);
+  /// Plane of constant z (SHiP, cm) to which tracks are extrapolated before
+  /// the vertex finding, upstream of the field of the spectrometer
+  double vertexReferenceZ = 0.;
 };
 
 ActsStrawTracker::ActsStrawTracker(const TGeoManager* geometry,
@@ -395,6 +490,7 @@ void ActsStrawTracker::ClearEvent() {
   fImpl->measurements.clear();
   fImpl->tracks.clear();
   fImpl->trackMeasurements.clear();
+  fImpl->fittedTrackMeasurements.clear();
 }
 
 Int_t ActsStrawTracker::AddMeasurement(Int_t detectorId, Double_t driftRadius,
@@ -467,8 +563,19 @@ std::optional<std::size_t> ActsStrawTracker::Impl::fitOnce(
     const std::vector<Int_t>& indices,
     const Acts::BoundTrackParameters& start) {
   std::vector<Acts::SourceLink> sourceLinks;
+  // The measurement surfaces, with the passive material between them, in z
   std::vector<const Acts::Surface*> surfaces;
+  const auto& passive = straws.passivePlanes();
+  auto plane = passive.begin();
+  const double zFirst = measurements[indices.front()].wire->z;
+  while (plane != passive.end() && plane->z <= zFirst) {
+    ++plane;
+  }
   for (const Int_t index : indices) {
+    const double z = measurements[index].wire->z;
+    for (; plane != passive.end() && plane->z < z; ++plane) {
+      surfaces.push_back(plane->surface.get());
+    }
     sourceLinks.emplace_back(static_cast<std::size_t>(index));
     surfaces.push_back(measurements[index].surface);
   }
@@ -511,19 +618,9 @@ Int_t ActsStrawTracker::Impl::fit(const TrackCandidate& candidate,
     indices.push_back(index);
   }
 
-  // Momentum from the kink, with the field integral along this track
-  TrackCandidate refined = candidate;
-  const auto [integral, centre] = fieldIntegral(candidate.upstream);
-  const double kink = candidate.downstream.ty - candidate.upstream.ty;
-  if (integral != 0. && kink != 0.) {
-    const LineSegment& up = candidate.upstream;
-    const double pz =
-        std::min(std::abs(kKick * integral / kink), kMaxSeedMomentum);
-    refined.momentum = pz * std::sqrt(1. + up.tx * up.tx + up.ty * up.ty);
-    refined.charge = kink / integral > 0. ? 1 : -1;
-  }
+  // The pattern recognition gives the momentum and charge from the kink
   Acts::BoundTrackParameters start =
-      seed(refined, measurements[indices.front()]);
+      seed(candidate, measurements[indices.front()]);
 
   for (int refit = 0;; ++refit) {
     if (static_cast<int>(indices.size()) < kMinFitMeasurements) {
@@ -539,7 +636,7 @@ Int_t ActsStrawTracker::Impl::fit(const TrackCandidate& candidate,
     std::vector<std::pair<double, Int_t>> kept;
     const auto proxy = tracks.getTrack(*track);
     for (const auto state : proxy.trackStatesReversed()) {
-      if (!state.hasUncalibratedSourceLink() || !state.hasSmoothed()) {
+      if (!isFittedMeasurement(state)) {
         continue;
       }
       const auto index = static_cast<Int_t>(
@@ -563,6 +660,7 @@ Int_t ActsStrawTracker::Impl::fit(const TrackCandidate& candidate,
     }
     if (!changed || refit == kMaxRefits) {
       trackMeasurements.push_back(indices);
+      fittedTrackMeasurements.push_back(fittedMeasurements(*track));
       return static_cast<Int_t>(*track);
     }
     // Refit from the fitted parameters, with the seed uncertainties so the
@@ -570,7 +668,7 @@ Int_t ActsStrawTracker::Impl::fit(const TrackCandidate& candidate,
     auto params = proxy.createParametersAtReference();
     start = Acts::BoundTrackParameters(
         params.referenceSurface().getSharedPtr(), params.parameters(),
-        seed(refined, measurements[indices.front()]).covariance(),
+        seed(candidate, measurements[indices.front()]).covariance(),
         params.particleHypothesis());
     tracks.removeTrack(*track);
     std::sort(kept.begin(), kept.end());
@@ -599,14 +697,18 @@ Int_t ActsStrawTracker::FindTracks() {
   std::vector<Fitted> fitted;
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     const Int_t track = impl.fit(candidates[i], hits);
-    if (track < 0) {
-      continue;
+    if (track >= 0) {
+      const auto proxy = impl.tracks.getTrack(track);
+      if (proxy.nDoF() > 0) {
+        fitted.push_back(
+            {i, proxy.chi2() / proxy.nDoF(), impl.trackMeasurements[track]});
+      }
     }
-    const auto proxy = impl.tracks.getTrack(track);
-    if (proxy.nDoF() > 0) {
-      fitted.push_back(
-          {i, proxy.chi2() / proxy.nDoF(), impl.trackMeasurements[track]});
-    }
+    // Only the fit quality and the hits are needed here, and the accepted
+    // tracks are refitted below, so the fitted states are dropped at once:
+    // a busy event has thousands of candidates
+    impl.tracks.clear();
+    impl.trackMeasurements.clear();
   }
   const auto rank = [](const Fitted& f) {
     return f.chi2PerNdf -
@@ -643,6 +745,7 @@ Int_t ActsStrawTracker::FindTracks() {
             });
   impl.tracks.clear();
   impl.trackMeasurements.clear();
+  impl.fittedTrackMeasurements.clear();
   for (const Fitted* f : accepted) {
     impl.fit(candidates[f->candidate], hits);
   }
@@ -657,11 +760,11 @@ Int_t ActsStrawTracker::FitCandidate(const std::vector<Int_t>& measurements) {
 }
 
 std::vector<Int_t> ActsStrawTracker::GetTrackMeasurements(Int_t track) const {
-  if (track < 0 ||
-      static_cast<std::size_t>(track) >= fImpl->trackMeasurements.size()) {
+  if (track < 0 || static_cast<std::size_t>(track) >=
+                       fImpl->fittedTrackMeasurements.size()) {
     throw std::out_of_range("ActsStrawTracker: track index out of range");
   }
-  return fImpl->trackMeasurements[track];
+  return fImpl->fittedTrackMeasurements[track];
 }
 
 Int_t ActsStrawTracker::GetNTracks() const {
@@ -675,8 +778,11 @@ RecoTrack ActsStrawTracker::GetTrack(Int_t track) const {
 
   std::vector<Double_t> residuals;
   std::vector<Double_t> pulls;
+  std::vector<Double_t> xFittedPoints;
+  std::vector<Double_t> yFittedPoints;
+  std::vector<Double_t> zFittedPoints;
   for (const auto state : proxy.trackStatesReversed()) {
-    if (!state.hasCalibrated() || !state.hasSmoothed()) {
+    if (!isFittedMeasurement(state)) {
       continue;
     }
     const double measured = state.template calibrated<1>()(0);
@@ -690,9 +796,17 @@ RecoTrack ActsStrawTracker::GetTrack(Int_t track) const {
     residuals.push_back(residual / ActsFrame::kShipLength);
     pulls.push_back(
         residualVariance > 0. ? residual / std::sqrt(residualVariance) : 0.);
+    const Acts::Vector3 fittedPosition = ActsFrame::positionToShip(
+        tangent(state.referenceSurface(), state.smoothed(), impl.gctx).first);
+    xFittedPoints.push_back(fittedPosition.x());
+    yFittedPoints.push_back(fittedPosition.y());
+    zFittedPoints.push_back(fittedPosition.z());
   }
   std::reverse(residuals.begin(), residuals.end());
   std::reverse(pulls.begin(), pulls.end());
+  std::reverse(xFittedPoints.begin(), xFittedPoints.end());
+  std::reverse(yFittedPoints.begin(), yFittedPoints.end());
+  std::reverse(zFittedPoints.begin(), zFittedPoints.end());
 
   const Acts::Vector3 position =
       ActsFrame::positionToShip(params.position(impl.gctx));
@@ -702,7 +816,9 @@ RecoTrack ActsStrawTracker::GetTrack(Int_t track) const {
                    static_cast<Int_t>(std::lround(params.charge())),
                    upperTriangle<6>(shipCovariance(params, impl.gctx)),
                    proxy.chi2(), proxy.nDoF(), proxy.nMeasurements(),
-                   std::move(residuals), std::move(pulls));
+                   std::move(xFittedPoints), std::move(yFittedPoints),
+                   std::move(zFittedPoints), std::move(residuals),
+                   std::move(pulls));
 }
 
 Bool_t ActsStrawTracker::FitVertex(const std::vector<Int_t>& tracks,
@@ -724,9 +840,11 @@ Bool_t ActsStrawTracker::FitVertex(const std::vector<Int_t>& tracks,
   std::vector<Acts::BoundTrackParameters> atPlane;
   for (int iteration = 0; iteration < kVertexIterations; ++iteration) {
     const auto plane = constantZPlane(point);
+    const double planeZ = ActsFrame::positionToShip(point).z();
     atPlane.clear();
     for (const auto& params : fitted) {
-      auto extrapolated = impl.extrapolate(impl.extrapolator, params, *plane);
+      auto extrapolated =
+          impl.extrapolateThroughMaterial(params, *plane, planeZ);
       if (!extrapolated) {
         return false;
       }
@@ -786,13 +904,15 @@ Bool_t ActsStrawTracker::FitVertex(const std::vector<Int_t>& tracks,
   const Acts::SquareMatrix3 positionCovariance =
       rotation * actsCovariance * rotation.transpose() /
       (ActsFrame::kShipLength * ActsFrame::kShipLength);
-  // Fit quality: the DOCA against its uncertainty for two tracks
+  // Fit quality: the DOCA against its uncertainty for two tracks. There is
+  // none for more tracks, so chi2 and nDoF are 0 and the vertex does not
+  // look like a perfect fit.
   const double docaVariance = propagated(3, 3);
-  const double chi2 =
-      twoTracks && docaVariance > 0. ? baseDoca * baseDoca / docaVariance : 0.;
+  const bool hasChi2 = twoTracks && docaVariance > 0.;
   vertex = RecoVertex(TVector3(position.x(), position.y(), position.z()),
-                      upperTriangle<3>(positionCovariance), chi2,
-                      twoTracks ? 1. : 2. * n - 3.);
+                      upperTriangle<3>(positionCovariance),
+                      hasChi2 ? baseDoca * baseDoca / docaVariance : 0.,
+                      hasChi2 ? 1. : 0.);
 
   for (int i = 0; i < n; ++i) {
     const Acts::Vector3 momentum =
@@ -805,6 +925,119 @@ Bool_t ActsStrawTracker::FitVertex(const std::vector<Int_t>& tracks,
     vertex.SetDoca(baseDoca / ActsFrame::kShipLength);
   }
   return true;
+}
+
+Int_t ActsStrawTracker::FindVertices(const std::vector<Int_t>& tracks,
+                                     std::vector<RecoVertex>& vertices) const {
+  const auto& impl = *fImpl;
+  vertices.clear();
+
+  // The vertex finding takes tracks as straight lines, so first bring them
+  // through the field and the material to a plane upstream of the field
+  const double referenceZ = impl.vertexReferenceZ;
+  const auto referencePlane =
+      constantZPlane(ActsFrame::positionToActs(0., 0., referenceZ));
+  std::vector<Int_t> used;
+  std::vector<Acts::BoundTrackParameters> original;
+  std::vector<Acts::BoundTrackParameters> atReference;
+  for (const Int_t track : tracks) {
+    auto params = impl.trackParameters(track);
+    auto extrapolated =
+        impl.extrapolateThroughMaterial(params, *referencePlane, referenceZ);
+    if (extrapolated) {
+      used.push_back(track);
+      original.push_back(std::move(params));
+      atReference.push_back(std::move(*extrapolated));
+    }
+  }
+  if (used.size() < tracks.size()) {
+    ACTS_LOG_WITH_LOGGER(*impl.logger, Acts::Logging::WARNING,
+                         tracks.size() - used.size()
+                             << " of " << tracks.size()
+                             << " tracks left out of the vertex finding: "
+                                "no extrapolation to z = "
+                             << referenceZ << " cm");
+  }
+  auto found = impl.vertexFinder.find(atReference, impl.gctx, impl.mctx);
+  if (found.empty()) {
+    return 0;
+  }
+
+  // Then once more, with each track brought through the material of the
+  // decay volume to the plane of the vertex in which it has the largest
+  // weight, so that the scattering on the way is accounted for
+  std::vector<Acts::BoundTrackParameters> atVertex;
+  atVertex.reserve(used.size());
+  for (std::size_t i = 0; i < used.size(); ++i) {
+    const FoundVertex* best = nullptr;
+    double bestWeight = 0.;
+    for (const auto& vertex : found) {
+      for (const auto& track : vertex.tracks) {
+        if (track.index == i && track.weight > bestWeight) {
+          best = &vertex;
+          bestWeight = track.weight;
+        }
+      }
+    }
+    std::optional<Acts::BoundTrackParameters> extrapolated;
+    if (best != nullptr) {
+      const double vertexZ = ActsFrame::positionToShip(best->position).z();
+      extrapolated = impl.extrapolateThroughMaterial(
+          original[i], *constantZPlane(best->position), vertexZ);
+    }
+    atVertex.push_back(extrapolated ? std::move(*extrapolated)
+                                    : atReference[i]);
+  }
+  // If the second search finds nothing, keep the vertices of the first,
+  // with the tracks it was given
+  auto refined = impl.vertexFinder.find(atVertex, impl.gctx, impl.mctx);
+  const bool refinedFound = !refined.empty();
+  if (refinedFound) {
+    found = std::move(refined);
+  }
+  const auto& inputs = refinedFound ? atVertex : atReference;
+
+  const Acts::RotationMatrix3 rotation = ActsFrame::toShipRotation();
+  for (const auto& vertex : found) {
+    const Acts::Vector3 position = ActsFrame::positionToShip(vertex.position);
+    const Acts::SquareMatrix3 covariance =
+        rotation * vertex.covariance * rotation.transpose() /
+        (ActsFrame::kShipLength * ActsFrame::kShipLength);
+    RecoVertex out(TVector3(position.x(), position.y(), position.z()),
+                   upperTriangle<3>(covariance), vertex.chi2, vertex.nDoF);
+    std::vector<ActsVertexGeometry::Tangent> daughters;
+    for (const auto& track : vertex.tracks) {
+      // The track refitted at the vertex, if the fit gave its covariance
+      const auto& params = track.atVertex.covariance().has_value()
+                               ? track.atVertex
+                               : inputs[track.index];
+      const Acts::Vector3 momentum =
+          ActsFrame::momentumToShip(params.momentum());
+      out.AddTrack(
+          used[track.index], TVector3(momentum.x(), momentum.y(), momentum.z()),
+          upperTriangle<3>(shipMomentumCovariance(params)), track.weight);
+      if (track.weight >= RecoVertex::kMinTrackWeight) {
+        const auto& input = inputs[track.index];
+        daughters.push_back(
+            tangent(input.referenceSurface(), input.parameters(), impl.gctx));
+      }
+    }
+    // The largest distance of closest approach between two tracks of the
+    // vertex, before the fit
+    double doca = -1.;
+    for (std::size_t i = 0; i < daughters.size(); ++i) {
+      for (std::size_t j = i + 1; j < daughters.size(); ++j) {
+        doca = std::max(doca,
+                        lineDistance(daughters[i].first, daughters[i].second,
+                                     daughters[j].first, daughters[j].second));
+      }
+    }
+    if (doca >= 0.) {
+      out.SetDoca(doca / ActsFrame::kShipLength);
+    }
+    vertices.push_back(std::move(out));
+  }
+  return static_cast<Int_t>(vertices.size());
 }
 
 Double_t ActsStrawTracker::DistanceToHit(Int_t track,
@@ -822,6 +1055,50 @@ Double_t ActsStrawTracker::DistanceToHit(Int_t track,
   const auto& local = result->parameters();
   return std::hypot(local[Acts::eBoundLoc0], local[Acts::eBoundLoc1]) /
          ActsFrame::kShipLength;
+}
+
+Bool_t ActsStrawTracker::ExtrapolateToZ(Int_t track, Double_t z,
+                                        Bool_t fromLastHit, TVector3& position,
+                                        TVector3& momentum,
+                                        std::vector<Double_t>& covariance,
+                                        Double_t& pathLength) const {
+  const auto& impl = *fImpl;
+  const auto start = impl.endSmoothedParameters(track, fromLastHit);
+  const auto plane = constantZPlane(ActsFrame::positionToActs(0., 0., z));
+  const auto result =
+      impl.extrapolateWithLength(impl.extrapolator, start, *plane);
+  if (!result) {
+    return false;
+  }
+  const auto& [params, length] = *result;
+  const Acts::Vector3 pos =
+      ActsFrame::positionToShip(params.position(impl.gctx));
+  const Acts::Vector3 mom = ActsFrame::momentumToShip(params.momentum());
+  position.SetXYZ(pos.x(), pos.y(), pos.z());
+  momentum.SetXYZ(mom.x(), mom.y(), mom.z());
+  covariance.clear();
+  if (params.covariance().has_value()) {
+    const auto elements = upperTriangle<6>(shipCovariance(params, impl.gctx));
+    covariance.assign(elements.begin(), elements.end());
+  }
+  pathLength = length / ActsFrame::kShipLength;
+  return true;
+}
+
+Double_t ActsStrawTracker::TrackLength(Int_t track) const {
+  const auto& impl = *fImpl;
+  const auto first = impl.endSmoothedParameters(track, false);
+  const auto last = impl.endSmoothedParameters(track, true);
+  if (&first.referenceSurface() == &last.referenceSurface()) {
+    // a single fitted measurement
+    return std::numeric_limits<Double_t>::quiet_NaN();
+  }
+  const auto result = impl.extrapolateWithLength(impl.extrapolator, first,
+                                                 last.referenceSurface());
+  if (!result) {
+    return std::numeric_limits<Double_t>::quiet_NaN();
+  }
+  return std::abs(result->second) / ActsFrame::kShipLength;
 }
 
 Int_t ActsStrawTracker::GetNStraws() const {

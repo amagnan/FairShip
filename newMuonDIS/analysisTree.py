@@ -105,6 +105,27 @@ def flatten(record):
     return values
 
 
+def omit_unused_shower_tracks(values):
+    """Keep analysis tracks and their ancestry; discard other shower payloads."""
+    mothers = values["track_mother_id"]
+    keep = {i for i, mother in enumerate(mothers) if mother <= 0}
+    for i, (timing, stations) in enumerate(zip(values["track_has_timing_hit"], values["track_station_mask"])):
+        if timing and stations & ((1 << 1) | (1 << 2)) and stations & ((1 << 3) | (1 << 4)):
+            keep.add(i)
+    pending = list(keep)
+    while pending:
+        mother = mothers[pending.pop()]
+        if mother > 0 and mother not in keep:
+            keep.add(mother)
+            pending.append(mother)
+    omitted = set(range(len(mothers))) - keep
+    for name, column in values.items():
+        if name.startswith("track_"):
+            for i in omitted:
+                column[i] = -1 if name == "track_mother_id" else 0
+    return values
+
+
 def unflatten(values):
     """Reconstruct the small Python view used by the existing selection/diagnostics."""
     record = {name: values[name] for name in ("source_file", "file_uuid", "source_entry", "material", "geometry_file")}
@@ -160,13 +181,14 @@ def unflatten(values):
     from analyseEvents import particle_counts
 
     leading = record["leading_pair"]
+    present_tracks = [track for track in tracks if track["pdg_id"] != 0]
     record["particle_counts"] = {
         "initial_DIS": {charge: values[f"n_{charge}"] for charge in ("charged", "neutral")},
-        "all": particle_counts(tracks),
-        "excluding_input_muon": particle_counts(tracks, {0}),
-        "direct_daughters": particle_counts([t for t in tracks if t["mother_id"] == 0]),
+        "all": particle_counts(present_tracks),
+        "excluding_input_muon": particle_counts(present_tracks, {0}),
+        "direct_daughters": particle_counts([t for t in present_tracks if t["mother_id"] == 0]),
         "excluding_input_muon_and_leading_pair": particle_counts(
-            tracks, {0, *(leading["track_ids"] if leading else [])}
+            present_tracks, {0, *(leading["track_ids"] if leading else [])}
         ),
     }
     return record
@@ -198,7 +220,7 @@ class TreeWriter:
                 self.tree.Branch(name, buffer)
 
     def write_record(self, record):
-        values = flatten(record)
+        values = omit_unused_shower_tracks(flatten(record))
         for name, kind in SCHEMA.items():
             buffer, value = self.buffers[name], values[name]
             if kind == "S":

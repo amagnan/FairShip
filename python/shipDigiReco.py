@@ -39,7 +39,7 @@ class ShipDigiReco:
 
     def __init__(self, finput, fout, fgeo, validation: bool = False) -> None:
         self.validation = validation
-        self.trackFitter = getattr(global_variables, "trackFitter", "genfit")
+        self.trackFitter = getattr(global_variables, "trackFitter", "acts")
         # Always allocate the counter dict so static analysis sees it as
         # subscriptable; entries are only updated when self.validation is true,
         # so a non-validation run still ends with the zeroed defaults.
@@ -138,6 +138,11 @@ class ShipDigiReco:
         if self.trackFitter == "acts":
             # straw surfaces from the loaded geometry, and the simulation field
             self.actsTracker = make_tracker(ROOT.gGeoManager, global_variables.fieldMaker.getGlobalField())
+            # Planes the fitted tracks are extrapolated to and stored at:
+            # the UBT and timing-detector z of the geometry, or None (not
+            # stored) for a detector that is not in it
+            self.ubtZ = self._extrapolationZ("UpstreamTagger")
+            self.timeDetZ = self._extrapolationZ("TimeDet")
         else:
             # init geometry and mag. field
             self.geoMat = ROOT.genfit.TGeoMaterialInterface()
@@ -231,15 +236,15 @@ class ShipDigiReco:
         for vtx in vertices:
             self.fACTSVertexArray.push_back(vtx)
 
-            # Create a ShipParticle from the vertex fit from 2 track vertices
-            if len(vtx.trackIds()) != 2:
-                logger.debug("Skipping vertex with %d tracks (expected 2)", len(vtx.trackIds()))
+            # A particle from the tracks that come from the vertex
+            daughters = [i for i, w in enumerate(vtx.trackWeights()) if w >= ROOT.SHiP.RecoVertex.kMinTrackWeight]
+            if len(daughters) < 2:
+                logger.debug("Skipping vertex with %d tracks from it", len(daughters))
                 continue
-            t1, t2 = vtx.trackIds()
             # The daughters are taken to be muons, as in the GenFit vertexing
             P = ROOT.TLorentzVector()
             covP = np.zeros((4, 4))
-            for i in range(2):
+            for i in daughters:
                 p = np.array([vtx.trackPx()[i], vtx.trackPy()[i], vtx.trackPz()[i]])
                 energy = math.hypot(np.linalg.norm(p), MUON_MASS)
                 P += ROOT.TLorentzVector(float(p[0]), float(p[1]), float(p[2]), energy)
@@ -250,7 +255,8 @@ class ShipDigiReco:
                 jacobian = np.vstack([np.eye(3), p / energy])
                 covP += jacobian @ cov @ jacobian.T
             vertex_position_4d = ROOT.TLorentzVector(vtx.x(), vtx.y(), vtx.z(), 0.0)
-            particle = ROOT.ShipParticle(9900015, 0, -1, -1, t1, t2, P, vertex_position_4d)
+            track_ids = ROOT.std.vector("int")([vtx.trackIds()[i] for i in daughters])
+            particle = ROOT.ShipParticle(9900015, 0, -1, -1, track_ids, P, vertex_position_4d)
 
             # ShipParticle::SetCovP takes the upper triangle of the 4x4 (px, py,
             # pz, E) covariance, row by row.
@@ -343,7 +349,20 @@ class ShipDigiReco:
             self.strawHits,
             self.sigma_spatial,
             fit_vertex=global_variables.vertexing,
+            ubt_z=self.ubtZ,
+            td_z=self.timeDetZ,
         )
+
+    @staticmethod
+    def _extrapolationZ(detector: str) -> float | None:
+        """The z (cm) of a detector built in this geometry, or None if it was left out."""
+        if detector not in global_variables.modules:
+            logger.info("%s is not in the geometry: its track extrapolations are not stored", detector)
+            return None
+        z = getattr(getattr(global_variables.ShipGeo, detector, None), "z", None)
+        if z is None:
+            logger.warning("No %s.z in the geometry configuration: its track extrapolations are not stored", detector)
+        return z
 
     def _truthCandidates(self) -> list[dict]:
         """Build track candidates from MC truth: the straw hits of each charged MC track.

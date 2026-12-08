@@ -1719,6 +1719,7 @@ def _run(config, output_streams):
                     "ties ordered by MCTrack IDs",
                     "particle_count_default": "initial DIS products: mother ID 0 and weight different from input muon",
                     "tree": "events.root:DIS; typed branches, one entry per event",
+                    "track_storage": "Retain direct tracks, tracks with tracking and timing hits, and their ancestors; zero other shower track payloads while preserving MCTrack indices",
                     "selected_pairs": "smallest DOCA at each passed stage, ties by MCTrack IDs",
                     "common_ancestor": "nearest shared ancestor, including a selected parent; excludes input muon 0; -1/0 ID/PDG when absent",
                     "scaled_weights": "multiply saved weights by normalization_scale from run.json",

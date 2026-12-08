@@ -90,6 +90,9 @@ void MuDISProcessor::initPythia6() {
   fPythia->SetMSTU(11, fPythiaOutputUnit);
   LOG(info) << "Pythia6 messages: "
             << (fPythiaOutputUnit == 6 ? "stdout" : "fort.11");
+  // Report a failed initialisation through MSTI(53) instead of stopping, so
+  // that a muon without any process to generate can be skipped.
+  fPythia->SetMSTP(127, 1);
 }
 
 void MuDISProcessor::rotate(const TVector3& pvec, const double& theta,
@@ -328,6 +331,12 @@ void MuDISProcessor::generateDISevents(const std::string& tType,
                 << std::endl;
   };
   initialize("p+");
+  if (fPythia->GetMSTI(53) == 1) {
+    LOG(warn) << " --- Pythia found nothing to generate for momentum " << P
+              << " in material " << aLabel
+              << " on a proton target. Skipping this muon.";
+    return;
+  }
   aDISBr.pPythia = P;
   bool isProton = true;
   // print summary of initialisation params
@@ -343,6 +352,13 @@ void MuDISProcessor::generateDISevents(const std::string& tType,
     //---> update to real material ??
     if (ia == static_cast<int>(fnDIS / 2)) {
       initialize("n0");
+      if (fPythia->GetMSTI(53) == 1) {
+        LOG(warn) << " --- Pythia found nothing to generate for momentum " << P
+                  << " in material " << aLabel
+                  << " on a neutron target. Keeping only the " << ia
+                  << " proton events for this muon.";
+        break;
+      }
       isProton = false;
     }
 

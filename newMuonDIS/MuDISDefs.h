@@ -394,6 +394,19 @@ struct MuonInBranches {
       fValid &= BindInputBranch(current, "muon_SSTPoints", &sstPt);
       fValid &= BindInputBranch(current, "muon_path_length", &pathLength);
       for (unsigned i = 0; i < nMats; ++i) {
+        // SBTss was added after the original disgen schema. Only a wholly
+        // absent category is legacy input; partial categories remain errors.
+        // Clear() resets its buffers on every entry, including chain changes.
+        if (i == SBTss) {
+          bool present = false;
+          for (auto* branch : *current->GetListOfBranches()) {
+            if (TString(branch->GetName()).EndsWith("_SBTss")) {
+              present = true;
+              break;
+            }
+          }
+          if (!present) continue;
+        }
         const TString name = "muon_path_length_" + MatTypeStr[i];
         fValid &= BindInputBranch(current, name, &pathLengthByMat[i]);
         fValid &= br[i].SetupTree(current, MatTypeStr[i]);

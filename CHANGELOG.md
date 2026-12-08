@@ -12,6 +12,63 @@ it in future.
 
 ## Unreleased
 
+### Added
+
+* Some extra fields added to the ACTS `RecoTrack`. These are the smoothed hit positions on the track, track length and extrapolation of the track to the UBT and timing detector planes. The `RecoTrack` class version number has been incremented. #1537
+
+### Changed
+
+* The hit lists in `Tracklets` and `fitTrack2MC` now come from fitted states. They therefore leave out any surface that ACTS skipped. #1537
+* `--patRec Segments` handles busy events and tracks far from the magnet axis. On neutrino DIS events (149 jobs of one seed of the gsimple sample, 183k reconstructible tracks) it finds 95.8 ± 0.1% of the tracks instead of 86.9 ± 0.1%, and 93.5% of the vertices instead of 80.4%, with 0.7% ghosts. In the 1.3% of events with more than 500 straw hits, where GenFit with AR finds almost nothing, it finds 89% (500-1000 hits) and 72% (more) of the tracks. A job of 2200 such events takes about 5 minutes; before, the median was 1.8 hours and some jobs ran over 8 hours. Segments are matched across the magnet with the integrals of Bx and By along the pair, because away from the axis the magnet also kicks tracks in x, and every pair that matches is a candidate for the track fit. Hits are looked up by bisection in sorted layers, the line fits solve fixed-size normal equations, repeated lines are merged and the search in the stereo views is bounded. On common-vertex muon events the efficiency rises by 0.2 to 2.4%, and on HNL decays by 0.7%.
+* The ACTS straw tracker includes the material outside the straws. When it is built, it reads the helium of the decay volume, the windows and the air in and between the stations from the TGeo geometry onto passive planes, which the track fit and the extrapolation to the vertex go through. The fit had only the straw walls and gas, about a quarter of the material, so its momentum pulls were 2.5 at 1-5 GeV/c and the HNL mass pull 1.7; both are now 1.1 (GenFit 0.9). Resolutions and efficiencies do not change.
+* The `--patRec Segments` match across the magnet adds the fit uncertainties of the two segments to its tolerances. A track at large angle can leave the straws downstream, so its downstream segment comes from one station and has a much less precise slope, and such pairs failed the match. On single muons up to 8 degrees the efficiency rises from 99.24 to 99.66%, on HNL daughters from 98.91 to 99.18%, and on neutrino DIS events from 96.2 to 97.1% (paired, +0.94 ± 0.02%), with the ghost rate going from 1.50 to 1.54%.
+* The ACTS straw tracker applies Highland's formula to the passive material of each region between two station centres as a whole, not plane by plane. The planes are thin, and on each of them the log term of the formula, negative below one radiation length, narrows the scattering, so the sum over a region came out too narrow, most of all in the decay volume, where the helium is cut into one-metre slices. Each plane's radiation length is now scaled so that the scattering of a region's planes adds up to Highland on the region's total thickness; the energy loss is unchanged. On muons the momentum pull goes from 1.16 to 1.08 ± 0.03 at 1-5 GeV/c, and on HNL decays the mass pull from 1.086 ± 0.006 to 1.029 ± 0.007, with the same resolution.
+* With `--trackFitter acts`, vertices are no longer fitted for every opposite-charge pair of good tracks. They are found among the good tracks with the ACTS adaptive multi-vertex finder (`ActsStrawTracker::FindVertices`), so an event can have any number of vertices of any number of tracks, of any charges. A track can belong to more than one vertex, with a weight in each (`RecoVertex::trackWeights()`); `RecoVertex::doca()` is the largest DOCA between two tracks of weight 0.5 or more. As a maximum over all pairs, it grows with the number of tracks, so a fixed cut on it is tighter for vertices of more tracks; the vertex chi2 per degree of freedom (`RecoVertex::chi2()`, `nDoF()`) does not depend on the number of tracks. The finder takes the tracks as straight lines in the decay volume: they are extrapolated through the field and the passive material to a plane upstream of the spectrometer field, and once the vertices are found, through the material of the decay volume to the plane of their vertex for a second search. As the beam is along x in the frame of the ACTS reconstruction, the vertices are seeded from the pair of tracks passing closest to each other instead of with the ACTS seed finders, which assume the beam along z. Each vertex with at least two tracks of weight 0.5 or more gives a `ShipParticle` with those tracks as daughters. Without particle identification, every daughter is taken to be a muon and every particle has the PDG code 9900015 (HNL), whatever its daughters and their net charge, so the mass is that of a decay to muons only; the daughters' charges are on their tracks. `ShipReco.py --vertexAllTracks` is removed.
+* `ShipParticle` (class version 4) can have any number of daughters, for vertices of more than two tracks: `GetNDaughters()` and `GetDaughters()` are new, and a constructor takes the daughters as a vector. The two-daughter constructors stay. `GetDaughter(i)` past the last daughter now throws `std::out_of_range`. Particles in files written before read back with their two daughters. `ShipAna`, `analysis_toolkit`, `tracking_benchmark`, the analysis example and the event display handle any number of daughters.
+* The tracking benchmark also reports the purity of the daughters of a candidate and the fraction of the tracks of a vertex that are its daughters. A candidate is matched to the truth vertex from which at least two of its daughters come, and a second candidate of the same vertex counts as fake.
+
+### Fixed
+
+* The ACTS track finding kept the first-pass fits of all candidates in memory until the ambiguity resolution. A neutrino DIS event with thousands of candidates took 8 GB, and 14 GB with the passive material. The fits are now dropped as they are made, and the same event needs 1.6 GB, with the same tracks.
+
+## 26.11 - 2026-11-26
+
+This release makes ACTS the default for pattern recognition, track fitting and
+vertexing in `ShipReco.py`, and moves the pixi environment to Pythia 8.318, so
+generator output and reco files differ from those of 26.10. Reco files made
+with the default options contain `RecoTracks` and `RecoVertices` instead of
+`FitTracks`. The ACTS fit takes the straw material from the geometry and
+smooths with the modified Bryson-Frazier smoother, and muon DIS generation no
+longer stops or hangs when Pythia 6 has nothing to generate for a muon.
+
+Breaking changes: scripts that read `FitTracks` from reco files made with the
+default options have to read the ACTS branches or run `ShipReco.py` with
+`--trackFitter genfit`. GenFit and the `FH`, `AR` and `TemplateMatching`
+pattern recognition are deprecated. Environments built outside pixi need a
+ROOT built against the Pythia 8 version they use.
+
+### Added
+
+* GENIE (pythia8 build) is now a pixi dependency, so `macro/makeGenieEvents.py` can run `gmkspl`, `gevgen` and `gntpc` in the pixi environment without a separate GENIE installation.
+
+### Changed
+
+* The pixi environment uses Pythia 8.318 instead of 8.312, with ROOT, EvtGen, GENIE and the other packages that link Pythia 8 rebuilt against it. Generator output changes accordingly; SHiP productions see differences from 8.316 on. ROOT has to match: its EGPythia8 C++ module carries the Pythia 8 headers it was built with, and PyROOT reads Pythia 8 objects through them.
+* `ShipReco.py` uses ACTS for track fitting and vertexing (`--trackFitter acts`) and `--patRec Segments` for pattern recognition by default. Reco files therefore contain `RecoTracks` and `RecoVertices` instead of `FitTracks`. `--trackFitter genfit` gives the GenFit chain back, with `AR` pattern recognition unless `--patRec` says otherwise. `run_tracking_benchmark.py` has the same defaults.
+* The pixi environment uses pythia6 v6.4.28-ship2 (ShipSoft/pythia6#3). At initialisation, Pythia 6 evaluated DIS with kinematics left over from the other photon classes and could switch it off without a message; it now uses the same dummy kinematics as during generation. When no photon class has a positive cross section, it reports this through `MSTI(53)` (with `MSTP(127)=1`) instead of looping forever when generating events. Output is otherwise unchanged.
+* The pixi environment uses acts-core 48.5.0 instead of 48.2.0.
+
+### Deprecated
+
+* GenFit tracking and vertexing (`--trackFitter genfit`) and the `FH`, `AR` and `TemplateMatching` pattern recognition will be removed in a later release. `ShipReco.py` prints a warning when one of them is used.
+
+### Fixed
+
+* Muon DIS generation (`newMuonDIS`) skips a muon when Pythia 6 reports at initialisation that it has nothing to generate (`MSTI(53)`), instead of stopping the job or looping forever in `GenerateEvent`. If only the neutron initialisation fails, the proton events for that muon are kept. Catching an empty photon mixture needs pythia6 v6.4.28-ship2 (ShipSoft/pythia6#3), which the pixi environment now uses; with older pythia6 versions the job still hangs in that case.
+* The ACTS straw material now comes from the straw wall, gas and wire volumes of the geometry instead of fixed values. Each part counts with its mean path through the straw. A straw is now 5.3e-4 X0, where it was 5.7e-4: the walls were too thin (tracks taken through the straw centre) and the gas X0 was 30 m instead of 128 m (Ar/CO2 80/20).
+* The ACTS track fit smooths with the modified Bryson-Frazier smoother instead of the gain-matrix smoother. The gain-matrix smoother inverts the predicted covariance, which is nearly singular in the magnet, and below about 10 GeV/c the smoothed covariance could stop being positive definite, with a negative pz variance in places. In a test with tracks of 3-10 GeV/c through a 1 T magnet without material, this happened to 176 of 1000 tracks; now to none. In the full simulation, no fitted covariance had a negative variance before, and the track momenta and their uncertainties are unchanged (relative differences below 1e-9).
+* `run_tracking_benchmark.py` accepts only the `--patRec` values that `ShipReco.py` knows, so a typo fails before the simulation step instead of after it.
+
 ## 26.10 - 2026-10-28
 
 This release changes the geometry and the default field maps, and fixes bugs

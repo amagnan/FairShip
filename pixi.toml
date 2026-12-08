@@ -16,7 +16,10 @@ geant4 = ">=11.3"
 expat = "*"
 zlib = "*"
 freetype = "*"
-pythia8 = ">=8.312"
+# 8.318 and the ROOT built against it come from the SHiP channel until
+# conda-forge catches up. ROOT's EGPythia8 C++ module embeds the Pythia 8
+# headers it was built with, so ROOT has to match this version.
+pythia8 = ">=8.318"
 evtgen = ">=2.2"
 fmt = "*"
 # Available on both channels — pin to conda-forge so a future SHiP-channel
@@ -51,6 +54,10 @@ geant4-vmc = ">=6.7"
 fairroot = ">=19.0"
 genfit = ">=2.3"
 rootegpythia6 = "*"
+# GENIE tools (gevgen, gmkspl, gntpc) for macro/makeGenieEvents.py. The
+# configs in shipgen/genie_config use Pythia8Decayer2023, which needs the
+# pythia8 build; the pythia6 build stops with a FATAL error.
+genie = { version = "3.06.*", build = "pythia8*" }
 # Physics-metrics extraction/comparison CLIs used by the ci-* tasks.
 ship-ci-metrics = "*"
 # tauolapp and photospp are runtime-only (not needed for build)
@@ -121,7 +128,7 @@ cmd = "bash -c 'set -o pipefail; python python/experimental/check_overlaps.py --
 cmd = "python macro/getGeoInformation.py --geometry geo_ci-test.root --level 2"
 
 [tasks.ci-reco]
-cmd = "python macro/ShipReco.py -f sim_ci-test.root -g geo_ci-test.root --patRec AR --Debug"
+cmd = "python macro/ShipReco.py -f sim_ci-test.root -g geo_ci-test.root --Debug"
 
 [tasks.ci-ana]
 cmd = "python macro/ShipAna.py -f sim_ci-test.root -r sim_ci-test_rec.root -g geo_ci-test.root"
