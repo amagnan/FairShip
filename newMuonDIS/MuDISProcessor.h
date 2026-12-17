@@ -35,6 +35,9 @@ class MuDISProcessor {
   std::vector<std::string> GetMaterials() const {
     return fMaterials.GetMaterials();
   }
+  // Positive per-category overrides; unspecified categories use init's aDIS.
+  void SetNDISForMaterial(const std::string& name, int count);
+  int GetNDISForMaterial(const std::string& name) const;
 
   void rotate(const TVector3& pvec, const double& theta, const double& phi,
               TVector3& newp);
@@ -85,6 +88,7 @@ class MuDISProcessor {
 
   double fMinPythiaP;
   int fnDIS;
+  std::array<int, ShipMuDIS::nMats> fNDISPerMaterial{};
   int fP6seed;
   int fPythiaOutputUnit = 11;
   bool fRequireSBTHit = false;

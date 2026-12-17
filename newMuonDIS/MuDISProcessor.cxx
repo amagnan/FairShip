@@ -24,6 +24,12 @@
 using namespace ShipMuDIS;
 
 namespace {
+unsigned MaterialIndex(const std::string& name) {
+  for (unsigned index = 0; index < nMats; ++index)
+    if (name == MatTypeStr[index].Data()) return index;
+  throw std::invalid_argument("Unknown DIS material category: " + name);
+}
+
 double DISMinLength(const std::string& label, const MuonPath& path) {
   // Restrict MS to the material tail in accumulated z, with gaps removed.
   return label.find("MS") != label.npos
@@ -68,6 +74,18 @@ bool MuDISProcessor::init(const int& aEvts, const int& aStart,
   fGeoProcessor.SetZmax(aZmax);
   fGeoProcessor.SetZmin(aZmin);
   return true;
+}
+
+void MuDISProcessor::SetNDISForMaterial(const std::string& name, int count) {
+  const unsigned index = MaterialIndex(name);
+  if (count <= 0)
+    throw std::invalid_argument("nDIS for " + name + " must be strictly positive");
+  fNDISPerMaterial[index] = count;
+}
+
+int MuDISProcessor::GetNDISForMaterial(const std::string& name) const {
+  const int count = fNDISPerMaterial[MaterialIndex(name)];
+  return count > 0 ? count : fnDIS;
 }
 
 void MuDISProcessor::initPythia6() {
@@ -219,7 +237,7 @@ void MuDISProcessor::initEvent() {
   foutEv.initEvent(100);
   // Number of DIS events generated per volume.
   for (unsigned i(0); i < nMats; ++i) {
-    foutEv.br[i].initEvent(fnDIS);
+    foutEv.br[i].initEvent(GetNDISForMaterial(MatTypeStr[i].Data()));
   }
 }
 
@@ -345,12 +363,13 @@ void MuDISProcessor::generateDISevents(const std::string& tType,
   // Preserve the shield's material-tail restriction in compact z, then sample
   // actual segment length so changes of direction do not bias the vertices.
   const double minLength = DISMinLength(aLabel, aPath);
+  const int nDIS = GetNDISForMaterial(aLabel);
   double lastxs = 0;
-  for (int ia(0); ia < fnDIS; ++ia) {
+  for (int ia(0); ia < nDIS; ++ia) {
     LOG(debug) << " ---- Processing DIS event " << ia;
     //@FIXME AMM - half-way through, we change to neutron target with 50-50 :
     //---> update to real material ??
-    if (ia == static_cast<int>(fnDIS / 2)) {
+    if (ia == nDIS / 2) {
       initialize("n0");
       if (fPythia->GetMSTI(53) == 1) {
         LOG(warn) << " --- Pythia found nothing to generate for momentum " << P

@@ -69,6 +69,18 @@ change the canonical replay order. No recompilation is needed to select a subset
 Adding a new category still requires updating the geometry classification and
 branch definitions.
 
+Preparation uses `-d`/`--nDIS` as the number of DIS vertices to attempt per
+muon per selected material (default: 1000). Override individual categories with
+`--nDIS-per-material HE=2000 AIR=100`. Unspecified categories retain `--nDIS`;
+all counts must be positive integers. Unknown or duplicate categories are
+rejected. Overrides do not enable unselected categories: use `--materials` to
+choose where to generate. Each category uses its own count for the existing
+proton/neutron split, and weights still use the actual generated count.
+C++/PyROOT callers can use `SetNDISForMaterial("HE", 2000)` before processing
+and `GetNDISForMaterial("HE")` to read the effective count. Overrides survive
+`init()`, which sets the fallback for unspecified categories. Filter and replay
+already consume the stored per-material counts and need no new option.
+
 `SBTss` is appended after `REST` to preserve existing material IDs. It is enabled
 by default in preparation and can be selected explicitly with `--materials SBTss`.
 Prepared/filtered files from before this addition must be regenerated: readers

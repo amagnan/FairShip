@@ -44,8 +44,15 @@ def _dis_events(input_files, start_event):
                 skip -= entries
                 offset += entries
                 continue
+            # Match MuDISDefs.h: only a wholly absent SBTss category is legacy.
+            # Recompute per file so mixed legacy/current input chains work.
+            branches = {branch.GetName() for branch in tree.GetListOfBranches()}
+            file_materials = [
+                material for material in materials
+                if material != "SBTss" or any(name.endswith("_SBTss") for name in branches)
+            ]
             required = [branch for branch, _ in _POINT_BRANCHES]
-            for material in materials:
+            for material in file_materials:
                 required.extend((f"muon_nDISevt_{material}", f"mudis_DISvz_{material}"))
             for branch in required:
                 if not tree.GetBranch(branch):
@@ -57,7 +64,7 @@ def _dis_events(input_files, start_event):
             for entry in range(skip, entries):
                 if tree.GetEntry(entry) <= 0:
                     raise OSError(f"Cannot read MuonDIS entry {entry} in {name}")
-                for material in materials:
+                for material in file_materials:
                     count = int(getattr(tree, f"muon_nDISevt_{material}"))
                     vertices = getattr(tree, f"mudis_DISvz_{material}")
                     if count < 0 or len(vertices) != count:

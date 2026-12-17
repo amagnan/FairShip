@@ -57,7 +57,15 @@ parser.add_argument(
 )
 parser.add_argument("-z", "--z_max", type=float, default=20000)
 parser.add_argument("--z_min", type=float, default=2500, help="Minimum z in cm for diagnostics (default: 2500)")
-parser.add_argument("-d", "--nDIS", help="Number of DIS per muon to generate", required=False, default=1000, type=int)
+parser.add_argument("-d", "--nDIS", help="Default number of DIS per muon per material", required=False, default=1000, type=int)
+parser.add_argument(
+    "--nDIS-per-material",
+    nargs="+",
+    action="extend",
+    default=[],
+    metavar="CATEGORY=COUNT",
+    help="Override --nDIS for individual material categories, e.g. HE=2000 AIR=100; counts must be positive",
+)
 parser.add_argument(
     "--materials",
     "--dis-materials",
@@ -91,6 +99,18 @@ if args.materials is not None:
         muDis.SetMaterials(args.materials)
     except Exception as error:
         parser.error(str(error))
+ndis_overrides = set()
+for override in args.nDIS_per_material:
+    name, separator, value = override.partition("=")
+    if not separator or not name:
+        parser.error("--nDIS-per-material expects CATEGORY=COUNT")
+    if name in ndis_overrides:
+        parser.error(f"Duplicate --nDIS-per-material category: {name}")
+    try:
+        muDis.SetNDISForMaterial(name, int(value))
+    except Exception as error:
+        parser.error(f"Invalid --nDIS-per-material value {override!r}: {error}")
+    ndis_overrides.add(name)
 if not math.isfinite(args.poca_jump_threshold) or args.poca_jump_threshold < 0:
     parser.error("--poca-jump-threshold must be finite and nonnegative")
 
@@ -150,6 +170,10 @@ ok = muDis.init(args.n_events, args.start_event, 2.0, args.nDIS, theseed, args.z
 if not ok:
     print("Invalid initialisation. Doing nothing.")
     sys.exit(1)
+
+logging.info("DIS counts per muon: %s", ", ".join(
+    f"{name}={muDis.GetNDISForMaterial(str(name))}" for name in muDis.GetMaterials()
+))
 
 p = Path(args.inputfile)
 
